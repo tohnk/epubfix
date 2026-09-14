@@ -638,3 +638,239 @@ fn a_clean_book_is_untouched_by_all_of_this() {
     assert_eq!(read_epub(&before), after);
     assert!(has(&after, "OEBPS/ch1.xhtml"));
 }
+
+// ---------------------------------------------------------------------------
+// ncx-pagelist-unique
+// ---------------------------------------------------------------------------
+
+/// A book whose front matter is paginated in the same arabic numerals as its
+/// body. This is the shape of an Internet Archive *Gödel, Escher, Bach*, where
+/// the twentieth-anniversary preface runs 1–23 and the body runs 3–777, so
+/// pages 3–23 are claimed twice and epubcheck reports all 42 of them.
+fn paged_book(targets: &str) -> Vec<u8> {
+    let opf = opf2(
+        r#"    <item id="fm" href="fm.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+        r#"<itemref idref="fm"/><itemref idref="ch1"/>"#,
+    );
+    let toc = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:1234-5678"/></head>
+  <docTitle><text>Test</text></docTitle>
+  <navMap><navPoint id="n1" playOrder="1"><navLabel><text>A</text></navLabel>
+    <content src="fm.xhtml"/></navPoint></navMap>
+  <pageList>{targets}
+  </pageList>
+</ncx>"#
+    );
+    let pages = |label: &str| {
+        let mut out = String::new();
+        for n in 1..=9 {
+            out.push_str(&format!(r#"<p id="page-{n}">{label} {n}</p>"#));
+        }
+        out
+    };
+    book(&[
+        ("META-INF/container.xml", CONTAINER),
+        ("OEBPS/content.opf", &opf),
+        ("OEBPS/toc.ncx", &toc),
+        ("OEBPS/fm.xhtml", &doc("", &pages("front"))),
+        ("OEBPS/ch1.xhtml", &doc("", &pages("body"))),
+    ])
+}
+
+/// One `<pageTarget>` in a given file, numbered the way the sweep's books
+/// number them: `value` and label agree, and the fragment is `page-N`.
+fn target(n: u32, value: u32, file: &str) -> String {
+    format!(
+        r#"
+    <pageTarget id="pt{n}" type="normal" value="{value}" playOrder="{n}">
+      <navLabel><text>{value}</text></navLabel><content src="{file}.xhtml#page-{value}"/>
+    </pageTarget>"#
+    )
+}
+
+/// A target the book itself already files as front matter, which a run moved
+/// into `type="front"` may not land on.
+fn front_target(n: u32, value: u32, file: &str) -> String {
+    format!(
+        r#"
+    <pageTarget id="pf{n}" type="front" value="{value}" playOrder="{n}">
+      <navLabel><text>{value}</text></navLabel><content src="{file}.xhtml#page-{value}"/>
+    </pageTarget>"#
+    )
+}
+
+fn targets(runs: &[(&str, &[u32])]) -> String {
+    let mut n = 0;
+    runs.iter()
+        .flat_map(|(file, values)| values.iter().map(move |v| (*file, *v)))
+        .map(|(file, value)| {
+            n += 1;
+            target(n, value, file)
+        })
+        .collect()
+}
+
+#[test]
+fn a_front_run_the_body_climbs_past_is_retyped_whole() {
+    // Front matter 1,2,3 against a body 2,3,4: the body repeats 2 and 3 and
+    // then carries on past 3, so the front run is the superseded one.
+    let before = paged_book(&targets(&[("fm", &[1, 2, 3]), ("ch1", &[2, 3, 4])]));
+    let (outcome, after) = fix(&before);
+    let fixed = entry(&after, "OEBPS/toc.ncx");
+
+    // The whole run moves, page 1 included — it collided with nothing, but a
+    // preface half `front` and half `normal` describes the book worse.
+    assert_eq!(fixed.matches(r#"type="front""#).count(), 3, "{fixed}");
+    assert_eq!(fixed.matches(r#"type="normal""#).count(), 3, "{fixed}");
+
+    // Lossless: `type` alone carries the distinction, so every number that went
+    // in is still there, on the same side of the book it started.
+    assert_eq!(fixed.matches(" value=").count(), 6, "{fixed}");
+    for v in [1, 2, 3] {
+        assert!(
+            fixed.contains(&format!(r#"type="front" value="{v}""#)),
+            "front lost page {v}: {fixed}"
+        );
+    }
+    for v in [2, 3, 4] {
+        assert!(
+            fixed.contains(&format!(r#"type="normal" value="{v}""#)),
+            "body lost page {v}: {fixed}"
+        );
+    }
+
+    // Retyped, never deleted: every destination that went in comes out.
+    assert_eq!(fixed.matches("<pageTarget ").count(), 6, "{fixed}");
+    for file in ["fm", "ch1"] {
+        for page in [2, 3] {
+            assert!(
+                fixed.contains(&format!(r#"src="{file}.xhtml#page-{page}""#)),
+                "lost {file} page {page}: {fixed}"
+            );
+        }
+    }
+    assert!(
+        outcome.changes.iter().any(|c| c.contains("retyped 3")),
+        "got {:?}",
+        outcome.changes
+    );
+    assert!(outcome.findings.is_empty(), "got {:?}", outcome.findings);
+}
+
+#[test]
+fn a_run_that_would_land_on_an_existing_front_number_is_left_alone() {
+    // The book already files page 2 as front matter, so moving a run holding a
+    // 2 into `type="front"` would trade one collision for another. Measured:
+    // `front value="3"` twice is `not unique` just as `normal` twice is.
+    let before = paged_book(&format!(
+        "{}{}",
+        front_target(90, 2, "fm"),
+        targets(&[("fm", &[1, 2, 3]), ("ch1", &[2, 3, 4])])
+    ));
+    let (outcome, after) = fix(&before);
+    let fixed = entry(&after, "OEBPS/toc.ncx");
+
+    // Nothing moved, and nothing was given up to make it move.
+    assert_eq!(fixed.matches(r#"type="front""#).count(), 1, "{fixed}");
+    assert_eq!(fixed.matches(" value=").count(), 7, "{fixed}");
+    assert!(
+        !outcome.changes.iter().any(|c| c.contains("retyped")),
+        "got {:?}",
+        outcome.changes
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|f| f.contains("already spelled that way")),
+        "got {:?}",
+        outcome.findings
+    );
+}
+
+#[test]
+fn a_page_number_spelled_differently_is_a_different_number() {
+    // Measured against EPUB Check 5.3.0: value="03" beside value="3" is clean,
+    // because the pair is compared as text. A fixer that read both as the
+    // number 3 would move a run that has nothing wrong with it — and the
+    // codebase's own rule is that a repair with no defect behind it is not a
+    // repair.
+    let odd = r#"
+    <pageTarget id="px1" type="normal" value="1" playOrder="1">
+      <navLabel><text>1</text></navLabel><content src="fm.xhtml#page-1"/>
+    </pageTarget>
+    <pageTarget id="px2" type="normal" value="03" playOrder="2">
+      <navLabel><text>3</text></navLabel><content src="fm.xhtml#page-3"/>
+    </pageTarget>"#;
+    let before = paged_book(&format!("{odd}{}", targets(&[("ch1", &[3, 4, 5])])));
+    let (outcome, after) = fix(&before);
+    let fixed = entry(&after, "OEBPS/toc.ncx");
+    assert!(!fixed.contains(r#"type="front""#), "{fixed}");
+    assert!(fixed.contains(r#"value="03""#), "{fixed}");
+    assert!(
+        !outcome.changes.iter().any(|c| c.contains("retyped")),
+        "got {:?}",
+        outcome.changes
+    );
+    assert!(outcome.findings.is_empty(), "got {:?}", outcome.findings);
+}
+
+#[test]
+fn a_pagelist_that_only_climbs_is_left_alone() {
+    // No restart, so no run to supersede and nothing epubcheck would object to.
+    let before = paged_book(&targets(&[("fm", &[1, 2]), ("ch1", &[3, 4, 5])]));
+    let (outcome, after) = fix(&before);
+    let fixed = entry(&after, "OEBPS/toc.ncx");
+    assert!(!fixed.contains(r#"type="front""#), "{fixed}");
+    assert_eq!(fixed.matches(" value=").count(), 5, "{fixed}");
+    assert!(
+        !outcome.changes.iter().any(|c| c.contains("retyped")),
+        "got {:?}",
+        outcome.changes
+    );
+}
+
+#[test]
+fn a_restart_that_collides_with_nothing_is_left_alone() {
+    // The numbering restarts, but the two runs share no number, so the pairs
+    // are already unique and there is no error to answer for.
+    let before = paged_book(&targets(&[("fm", &[7, 8, 9]), ("ch1", &[1, 2, 3])]));
+    let (outcome, after) = fix(&before);
+    let fixed = entry(&after, "OEBPS/toc.ncx");
+    assert!(!fixed.contains(r#"type="front""#), "{fixed}");
+    assert_eq!(fixed.matches(" value=").count(), 6, "{fixed}");
+    assert!(
+        !outcome.changes.iter().any(|c| c.contains("retyped")),
+        "got {:?}",
+        outcome.changes
+    );
+    assert!(outcome.findings.is_empty(), "got {:?}", outcome.findings);
+}
+
+#[test]
+fn two_colliding_runs_of_equal_reach_are_reported_not_guessed_at() {
+    // An omnibus of equal halves: 1,2,3 twice. Neither run carries on past the
+    // other, so neither is recognisably the body, and renaming one on a coin
+    // toss would be worse than saying so.
+    let before = paged_book(&targets(&[("fm", &[1, 2, 3]), ("ch1", &[1, 2, 3])]));
+    let (outcome, after) = fix(&before);
+    let fixed = entry(&after, "OEBPS/toc.ncx");
+    assert!(!fixed.contains(r#"type="front""#), "{fixed}");
+    assert_eq!(fixed.matches(" value=").count(), 6, "{fixed}");
+    assert!(
+        !outcome.changes.iter().any(|c| c.contains("retyped")),
+        "got {:?}",
+        outcome.changes
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|f| f.contains("3 page number(s)")),
+        "got {:?}",
+        outcome.findings
+    );
+}

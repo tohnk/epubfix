@@ -75,6 +75,7 @@ Done: 1 fixed, 1 already clean, 0 failed.
 | `reference-fragments` | RSC-009, RSC-013 | drops a fragment from a reference to a stylesheet or raster image, which cannot have one |
 | `ncx-dead-entries` | RSC-007 | repoints a navigation entry whose document moved, and removes only the ones whose document is in the archive under no path, spelling or case |
 | `ncx-pagelist-attrs` | RSC-005 | completes the co-required `id`/`class` pair on a `<pageList>` that carries only one |
+| `ncx-pagelist-unique` | RSC-005 | retypes a whole `<pageList>` run as `type="front"` when a later run repeats its page numbers and then carries on past them — front matter paginated as if it were the body. `type` alone makes the pair unique, so every number, label and destination is kept; a run that would land on a number already spelled `front`, or two runs where neither climbs past the other, are reported rather than guessed at |
 | `ncx-entry-ids` | RSC-005 | gives every NCX navigation entry the `id` its schema requires |
 | `undeclared-resources` | RSC-008 | declares a file the book uses that the manifest never mentions |
 | `filenames` | PKG-009, PKG-010, PKG-011, OPF-060, RSC-020 | renames resources whose filenames a URL cannot address — illegal characters, a trailing dot, two entries differing only by case, or an unsafe *directory* component — and repoints every reference that resolves to one, `container.xml`'s `full-path` included |

@@ -1,6 +1,6 @@
 //! Fixes that apply to the NCX table of contents (`.ncx`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::{Captures, NoExpand, Regex};
@@ -8,7 +8,7 @@ use regex::{Captures, NoExpand, Regex};
 use crate::book::Book;
 use crate::fixers::filenames::as_url_path;
 use crate::fixers::{Fixer, Outcome};
-use crate::markup::{Edits, NodeKind, scan};
+use crate::markup::{Edits, Node, NodeKind, scan};
 use crate::paths::{Resolution, Resolver, relative_to};
 use crate::refs::resolve_href;
 use crate::util::basename;
@@ -391,6 +391,221 @@ impl Fixer for PageListAttrs {
         Outcome::change(format!(
             "completed the id/class pair on {fixed} half-attributed <pageList> element(s)"
         ))
+    }
+}
+
+/// RSC-005: `pageTarget combination of value and type is not unique`.
+///
+/// A `<pageList>` may not carry two targets with the same `type` and `value`,
+/// because that pair is what names a printed page. Books whose front matter is
+/// paginated in the same arabic numerals as their body break the rule by
+/// construction: an Internet Archive scan of *Gödel, Escher, Bach* numbers the
+/// twentieth-anniversary preface 1–23 and the body 3–777, so pages 3–23 are
+/// claimed twice and epubcheck reports all 42 of them.
+///
+/// Both runs are real places in the book — the preface is a whole file earlier
+/// in the spine, carrying its own `page-N` anchors — so deleting either would
+/// trade 42 errors for 23 lost destinations. The defect is not that those
+/// targets exist, nor what they are numbered; it is that they claim to be
+/// *body* pages.
+///
+/// # Measured, because the pair is what matters and only half of it was known
+///
+/// The table on [`crate::fixers::opf::SpinePageMap`] records that two
+/// `type="front"` carrying no value are clean, which is a fact about writing a
+/// page list rather than about repairing one. Against EPUB Check 5.3.0, the
+/// rest of it:
+///
+/// ```text
+/// normal value="3"  +  normal value="3"    not unique
+/// front  value="3"  +  front  value="3"    not unique
+/// front  value="3"  +  normal value="3"    clean
+/// front  value="3"  +  front  value="4"    clean
+/// front  (no value) +  normal value="3"    clean
+/// normal value="03" +  normal value="3"    clean
+/// ```
+///
+/// The last row is the one that keeps the comparison honest: `value` is matched
+/// as text, not as a number.
+///
+/// Row three is the one that decides the repair: `type` alone carries the whole
+/// distinction, so the number never has to be given up. One attribute changes
+/// and nothing else in the element is touched:
+///
+/// ```text
+/// <pageTarget type="normal" value="3">  ->  <pageTarget type="front" value="3">
+/// ```
+///
+/// The number, the label, the id, the `playOrder` and the destination all
+/// survive. What changes is a classification that was false, and "the third
+/// page of the front matter" is what `type="front" value="3"` already means, so
+/// the book ends up saying something truer than it said before.
+///
+/// Row two is why that is not unconditional: `front` is a namespace of its own,
+/// and a run moved into it can collide there just as easily.
+///
+/// # Which run is reclassified
+///
+/// Pagination climbs, so a value that does not exceed its predecessor is a
+/// restart, and every restart opens a run. A run is *superseded* when a later
+/// run repeats one of its numbers and then carries on past its highest — the
+/// exact shape of front matter numbered as if it were the body. In *GEB* that
+/// is one run of 23 against one of 775, and only the first is touched.
+///
+/// A superseded run moves whole, including pages of it that collide with
+/// nothing — the preface's own 1 and 2, which the body never reaches down to.
+/// A preface half `front` and half `normal` describes the book worse than
+/// either alone, and it is the run, not the collision, that was misfiled.
+///
+/// Two conditions hold it back, and both leave the book exactly as it arrived.
+/// "Carries on past" is strict, so two runs that merely repeat each other — an
+/// omnibus of equal halves — leave neither recognisable as the body, and
+/// guessing would rename half a book on a coin toss. And a run that would land
+/// on a number already spelled `type="front"`, by the book or by an earlier run
+/// moved in this same pass, stays where it is rather than trade one collision
+/// for another. Both are reported instead of repaired.
+pub struct PageListUnique;
+
+impl Fixer for PageListUnique {
+    fn name(&self) -> &'static str {
+        "ncx-pagelist-unique"
+    }
+    fn codes(&self) -> &'static [&'static str] {
+        &["RSC-005"]
+    }
+    fn description(&self) -> &'static str {
+        "retype a superseded pageList run as front matter, keeping every page number"
+    }
+
+    fn apply(&self, book: &mut Book) -> Outcome {
+        // A closure cannot stay generic over the borrow it hands back, and the
+        // spelling has to outlive the call to be compared against.
+        fn spelling(n: &Node) -> Option<&str> {
+            n.attr("value").map(|a| a.value.as_str())
+        }
+
+        let Some(name) = book.ncx_name().map(str::to_owned) else {
+            return Outcome::none();
+        };
+        let Some(text) = book.text(&name).map(str::to_owned) else {
+            return Outcome::none();
+        };
+        let Ok(nodes) = scan(&text) else {
+            return Outcome::none();
+        };
+
+        // Every pageTarget, so a run that moves can be checked against the
+        // pairs the book already spells.
+        let targets: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| n.name == "pagetarget" && n.kind != NodeKind::End)
+            .collect();
+        let typed = |n: &Node, kind: &str| n.attr("type").is_some_and(|t| t.value == kind);
+        let number = |n: &Node| n.attr("value")?.value.trim().parse::<u64>().ok();
+
+        // Only a `type="normal"` target carrying a number can be one half of
+        // this error; `special`, and `front` as the book found it, are already
+        // a different pair.
+        //
+        // Two readings of `value` are kept apart on purpose. The number orders
+        // the list, because that is what "the pagination climbs" means. The
+        // spelling decides what collides with what, because that is what
+        // epubcheck compares — measured, `value="03"` against `value="3"` is
+        // clean, and a fixer that read them as one number would move a run
+        // that had nothing wrong with it.
+        let normals: Vec<(usize, u64, &str)> = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| typed(n, "normal"))
+            .filter_map(|(i, n)| Some((i, number(n)?, spelling(n)?)))
+            .collect();
+
+        // Split on every value that fails to climb; each restart opens a run.
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        let mut previous: Option<u64> = None;
+        for (i, (_, value, _)) in normals.iter().enumerate() {
+            if previous.is_some_and(|p| *value > p) {
+                runs.last_mut()
+                    .expect("a run opened before previous was set")
+                    .push(i);
+            } else {
+                runs.push(vec![i]);
+            }
+            previous = Some(*value);
+        }
+        if runs.len() < 2 {
+            return Outcome::none();
+        }
+
+        // Runs climb, so a run's last value is its highest.
+        let top = |run: &[usize]| normals[*run.last().expect("a run is never empty")].1;
+
+        // The numbers `type="front"` already spells, which a moved run may not
+        // land on. Runs moved in this pass join it, so two of them cannot be
+        // stacked on each other either.
+        let mut fronts: HashSet<&str> = targets
+            .iter()
+            .filter(|n| typed(n, "front"))
+            .filter_map(|n| spelling(n))
+            .collect();
+
+        let mut moved: Vec<usize> = Vec::new();
+        let mut blocked = 0usize;
+        for (r, run) in runs.iter().enumerate() {
+            let mine: HashSet<&str> = run.iter().map(|&i| normals[i].2).collect();
+            let superseded = runs[r + 1..].iter().any(|later| {
+                top(later) > top(run) && later.iter().any(|&i| mine.contains(normals[i].2))
+            });
+            if !superseded {
+                continue;
+            }
+            if mine.iter().any(|v| fronts.contains(v)) {
+                blocked += 1;
+                continue;
+            }
+            fronts.extend(&mine);
+            moved.extend(run.iter().copied());
+        }
+
+        let mut outcome = Outcome::none();
+        if !moved.is_empty() {
+            let mut edits = Edits::new();
+            for &i in &moved {
+                let node = targets[normals[i].0];
+                let kind = node.attr("type").expect("normals were filtered on type");
+                edits.replace(kind.span.clone(), "type=\"front\"");
+            }
+            book.set_text(&name, edits.apply(&text));
+            outcome.push_change(format!(
+                "retyped {} superseded pageList target(s) as front matter",
+                moved.len()
+            ));
+        }
+
+        // Whatever is left over is still a collision, and still an error.
+        // Naming it beats leaving a person to rediscover it.
+        let done: HashSet<usize> = moved.into_iter().collect();
+        let mut survivors: HashMap<&str, u32> = HashMap::new();
+        for (i, (_, _, value)) in normals.iter().enumerate() {
+            if !done.contains(&i) {
+                *survivors.entry(value).or_default() += 1;
+            }
+        }
+        let unresolved = survivors.values().filter(|&&n| n > 1).count();
+        if unresolved > 0 {
+            let why = if blocked > 0 {
+                "moving one to type=\"front\" would land it on a number already spelled that way"
+            } else {
+                "no run of them carries on past another, so which is the body is not \
+                 something this can tell"
+            };
+            outcome.push_finding(format!(
+                "{name}: {unresolved} page number(s) are still claimed by more than one \
+                 type=\"normal\" pageTarget — {why}, so they are left as they are"
+            ));
+        }
+
+        outcome
     }
 }
 

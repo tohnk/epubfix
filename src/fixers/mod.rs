@@ -191,6 +191,7 @@ pub fn all(opts: &crate::Options) -> Vec<Box<dyn Fixer>> {
         // Before the renumbering, which closes the gaps removal leaves behind.
         Box::new(ncx::DeadNavEntries),
         Box::new(ncx::PageListAttrs),
+        Box::new(ncx::PageListUnique),
         Box::new(ncx::NavPointIds),
         Box::new(opf::LegacyOpfAttrs),
         Box::new(opf::DanglingRefines),
